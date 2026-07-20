@@ -7,10 +7,40 @@
 // Robimy to po stronie JS - 3 osobne SELECT-y i merge - bo Supabase JS
 // nie pozwala wygodnie na agregację po user_id w jednym zapytaniu bez
 // rzeźbienia widoku w SQL. Dla setek userów to spokojnie wystarczy.
+//
+// BUG NAPRAWIONY: PostgREST tnie pojedynczy SELECT do 1000 wierszy.
+// Po przekroczeniu 1000 typów w predictions ostatnie mecze wypadały
+// z sumowania i punkty za nie nie pojawiały się w rankingu (MS 2026:
+// 1027 typów, ucięte 27 - trzy ostatnie mecze). Oba zapytania idą teraz
+// przez pobierzPunkty(), które dociąga dane porcjami po 1000.
 
 import { redirect } from 'next/navigation';
 import { createClient } from '@/lib/supabase/server';
 import TabelaRankingu from '@/components/TabelaRankingu';
+
+const PORCJA = 1000;
+
+// Dociąga user_id + points z podanej tabeli porcjami po PORCJA wierszy.
+// order('id') jest konieczny - bez stabilnej kolejności kolejne .range()
+// mogłyby zwrócić duplikaty albo pominąć wiersze.
+async function pobierzPunkty(supabase, tabela) {
+  const wszystkie = [];
+  for (let od = 0; ; od += PORCJA) {
+    const { data, error } = await supabase
+      .from(tabela)
+      .select('user_id, points')
+      .order('id', { ascending: true })
+      .range(od, od + PORCJA - 1);
+    if (error) {
+      console.error(`[ranking] ${tabela} od ${od}:`, error.message);
+      break;
+    }
+    if (!data || data.length === 0) break;
+    wszystkie.push(...data);
+    if (data.length < PORCJA) break;
+  }
+  return wszystkie;
+}
 
 export default async function RankingPage() {
   const supabase = await createClient();
@@ -36,10 +66,10 @@ export default async function RankingPage() {
     profileQuery = profileQuery.eq('bot_ukryty', false);
   }
 
-  const [{ data: profile }, { data: bonusy }, { data: mecze }] = await Promise.all([
+  const [{ data: profile }, bonusy, mecze] = await Promise.all([
     profileQuery,
-    supabase.from('bonus_answers').select('user_id, points'),
-    supabase.from('predictions').select('user_id, points'),
+    pobierzPunkty(supabase, 'bonus_answers'),
+    pobierzPunkty(supabase, 'predictions'),
   ]);
 
   const sumaBonus = new Map();
